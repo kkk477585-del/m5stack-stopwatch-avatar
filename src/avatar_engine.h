@@ -17,6 +17,11 @@ enum class ExpressionId : uint8_t {
   Sad,
   Sleepy,
   Dizzy,
+  Wink,
+  Squint,
+  Cozy,
+  Pout,
+  Sweat,
   Count,
 };
 
@@ -159,6 +164,10 @@ class AvatarEngine {
                            int8_t side, uint32_t nowMs);
   void drawDizzyLightning(const EyePose& eye, float centerX, float centerY,
                           int8_t side, uint32_t nowMs);
+  static bool isCustomExpression(ExpressionId expression);
+  void drawCustomExpression(ExpressionId expression, float centerX,
+                            float centerY, float scale,
+                            DirtyRect& bounds, uint32_t nowMs);
   DirtyRect eyeBounds(const EyePose& eye, float centerX, float centerY,
                       float blink) const;
   void clearDirtyRect(const DirtyRect& rect);
@@ -234,4 +243,6 @@ class AvatarEngine {
   uint32_t previousRenderStartedUs_ = 0;
   DirtyRect previousLeftBounds_{};
   DirtyRect previousRightBounds_{};
+  DirtyRect previousCustomBounds_{};
+  ExpressionId renderedExpression_ = ExpressionId::Idle;
 };

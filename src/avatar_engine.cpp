@@ -337,6 +337,20 @@ const AvatarEngine::Keyframe kDizzyFrames[] = {
      210, 360, AvatarEngine::Easing::Spring},
 };
 
+// Custom stroke expressions drawn by 鸠鸠: thick white rounded strokes on
+// pure black. Their keyframes only provide a neutral face pose so the face
+// centre, scale and breathing motion stay consistent with the other faces.
+const AvatarEngine::MotionProfile kCustomMotion = makeMotion(
+    oscillator(0.0f, 0.0f, 0.0f), oscillator(0.0f, 3.0f, 1.25f),
+    oscillator(0.0f, 0.0f, 0.0f), oscillator(0.0f, 0.0f, 0.0f),
+    oscillator(1.0f, 0.005f, 1.15f));
+
+const AvatarEngine::Keyframe kCustomFrames[] = {
+    {makePose(makeEye(-225.0f, -15.0f, 155.0f, 360.0f),
+              makeEye(225.0f, -15.0f, 155.0f, 360.0f)),
+     240, 3300, AvatarEngine::Easing::Smooth},
+};
+
 const AvatarEngine::ExpressionSpec kExpressions[] = {
     {"IDLE", kIdleFrames, 1, AvatarEngine::PlaybackMode::Loop,
      kNaturalBlink, kIdleMotion, true},
@@ -362,6 +376,16 @@ const AvatarEngine::ExpressionSpec kExpressions[] = {
      kNoBlink, kSleepyMotion, false},
     {"DIZZY", kDizzyFrames, 3, AvatarEngine::PlaybackMode::Once,
      kNoBlink, kDizzyMotion, false},
+    {"WINK", kCustomFrames, 1, AvatarEngine::PlaybackMode::Once,
+     kNoBlink, kCustomMotion, false},
+    {"SQUINT", kCustomFrames, 1, AvatarEngine::PlaybackMode::Once,
+     kNoBlink, kCustomMotion, false},
+    {"COZY", kCustomFrames, 1, AvatarEngine::PlaybackMode::Once,
+     kNoBlink, kCustomMotion, false},
+    {"POUT", kCustomFrames, 1, AvatarEngine::PlaybackMode::Once,
+     kNoBlink, kCustomMotion, false},
+    {"SWEAT", kCustomFrames, 1, AvatarEngine::PlaybackMode::Once,
+     kNoBlink, kCustomMotion, false},
 };
 
 static_assert(sizeof(kExpressions) / sizeof(kExpressions[0]) ==
@@ -750,6 +774,16 @@ bool AvatarEngine::showFromCommand(const String& rawCommand, uint32_t nowMs) {
     expression = ExpressionId::Sleepy;
   } else if (command == "dizzy") {
     expression = ExpressionId::Dizzy;
+  } else if (command == "wink") {
+    expression = ExpressionId::Wink;
+  } else if (command == "squint") {
+    expression = ExpressionId::Squint;
+  } else if (command == "cozy") {
+    expression = ExpressionId::Cozy;
+  } else if (command == "pout") {
+    expression = ExpressionId::Pout;
+  } else if (command == "sweat") {
+    expression = ExpressionId::Sweat;
   } else {
     return false;
   }
@@ -947,6 +981,7 @@ void AvatarEngine::invalidate() {
   requiresFullClear_ = true;
   previousLeftBounds_.valid = false;
   previousRightBounds_.valid = false;
+  previousCustomBounds_.valid = false;
   nextFrameUs_ = 0;
 }
 
@@ -1172,6 +1207,667 @@ void AvatarEngine::drawDizzyLightning(const EyePose& eye, float centerX,
   drawBoltSegment(x2, y2, x3, y3);
 }
 
+bool AvatarEngine::isCustomExpression(ExpressionId expression) {
+  return expression == ExpressionId::Wink ||
+         expression == ExpressionId::Squint ||
+         expression == ExpressionId::Cozy ||
+         expression == ExpressionId::Pout ||
+         expression == ExpressionId::Sweat;
+}
+
+namespace {
+
+// Stroke geometry for the custom expressions is authored in screen
+// percentages of the 466 x 466 face (matching 鸠鸠's reference drawings)
+// and then mapped into the design space so face offsets, swipe and shake
+// move it exactly like the procedural eyes.
+constexpr float kCustomStrokeRadius = 27.0f;  // ~25 px stroke on 466 px
+
+struct CustomCanvas {
+  float centerX;
+  float centerY;
+  float unit;  // pixels per design unit
+  float minX = 1e9f;
+  float minY = 1e9f;
+  float maxX = -1e9f;
+  float maxY = -1e9f;
+
+  float px(float designX) const { return centerX + designX * unit; }
+  float py(float designY) const { return centerY + designY * unit; }
+  float screenToDesignX(float percent) const {
+    return (percent / 100.0f - 0.5f) * kDesignSize;
+  }
+  float screenToDesignY(float percent) const {
+    return (percent / 100.0f - 0.5f) * kDesignSize;
+  }
+  void include(float designX, float designY, float radiusDesign) {
+    minX = std::min(minX, px(designX) - radiusDesign * unit);
+    maxX = std::max(maxX, px(designX) + radiusDesign * unit);
+    minY = std::min(minY, py(designY) - radiusDesign * unit);
+    maxY = std::max(maxY, py(designY) + radiusDesign * unit);
+  }
+};
+
+
+// ---------------------------------------------------------------------------
+// v3: animated custom stroke expressions (鸠鸠's wink / squint / cozy / pout /
+// sweat). Each face is a small set of polylines in screen-percent space; every
+// frame the polylines are rebuilt from the elapsed expression time, so the
+// strokes can morph, bounce, breathe and sway instead of being stamped once.
+// Entering morphs the previous eyes (or previous custom strokes) into the new
+// shape with an elastic spring; leaving morphs the strokes back into the base
+// eyes just before the return, so nothing pops.
+// ---------------------------------------------------------------------------
+
+constexpr uint8_t kCustomMaxPoints = 16;
+constexpr uint8_t kCustomMaxStrokes = 6;
+constexpr uint32_t kCustomEnterMs = 460;
+constexpr uint32_t kCustomExitMs = 340;
+
+struct CustomStroke {
+  float x[kCustomMaxPoints];
+  float y[kCustomMaxPoints];
+  uint8_t count = 0;
+  float radius = kCustomStrokeRadius;  // design units
+  float alpha = 1.0f;                  // 0..1 visibility (sweat drop loop)
+};
+
+struct CustomShape {
+  CustomStroke strokes[kCustomMaxStrokes];
+  uint8_t count = 0;
+};
+
+float pctFromDesign(float design) { return design / 10.0f + 50.0f; }
+
+float customSpring(float progress) {
+  // Same under-damped spring the original keyframes use for their entrances.
+  if (progress >= 1.0f) return 1.0f;
+  if (progress <= 0.0f) return 0.0f;
+  return 1.0f - expf(-6.5f * progress) * cosf(10.0f * progress);
+}
+
+// Elastic pop that starts at 0, overshoots and settles at 1 (for parts that
+// grow in, like the sweat drop and the little mouth).
+float customPop(float progress) {
+  if (progress >= 1.0f) return 1.0f;
+  if (progress <= 0.0f) return 0.0f;
+  return 1.0f - expf(-5.5f * progress) * cosf(9.0f * progress);
+}
+
+void strokeAdd(CustomStroke& stroke, float x, float y) {
+  if (stroke.count >= kCustomMaxPoints) return;
+  stroke.x[stroke.count] = x;
+  stroke.y[stroke.count] = y;
+  ++stroke.count;
+}
+
+CustomStroke& shapeAdd(CustomShape& shape, float radius = kCustomStrokeRadius) {
+  CustomStroke& stroke = shape.strokes[shape.count < kCustomMaxStrokes
+                                           ? shape.count
+                                           : kCustomMaxStrokes - 1];
+  if (shape.count < kCustomMaxStrokes) ++shape.count;
+  stroke = CustomStroke{};
+  stroke.radius = radius;
+  return stroke;
+}
+
+void addSegment(CustomShape& shape, float x0, float y0, float x1, float y1,
+                float radius = kCustomStrokeRadius) {
+  CustomStroke& stroke = shapeAdd(shape, radius);
+  strokeAdd(stroke, x0, y0);
+  strokeAdd(stroke, x1, y1);
+}
+
+void addPolyline(CustomShape& shape, const float* xs, const float* ys,
+                 uint8_t count, float radius = kCustomStrokeRadius) {
+  CustomStroke& stroke = shapeAdd(shape, radius);
+  for (uint8_t i = 0; i < count; ++i) strokeAdd(stroke, xs[i], ys[i]);
+}
+
+// U arc opening upward (cozy eyes), sampled like v2's drawCustomU.
+void addUArc(CustomShape& shape, float centerX, float topY, float bottomY,
+             float width) {
+  constexpr int kSegments = 14;
+  CustomStroke& stroke = shapeAdd(shape);
+  const float halfWidth = width * 0.5f;
+  const float depth = bottomY - topY;
+  for (int index = 0; index <= kSegments; ++index) {
+    const float t = kPi * (1.0f - index / static_cast<float>(kSegments));
+    strokeAdd(stroke, centerX + cosf(t) * halfWidth, topY + sinf(t) * depth);
+  }
+}
+
+// Move / scale / rotate a stroke around a pivot (percent space).
+void transformStroke(CustomStroke& stroke, float pivotX, float pivotY,
+                     float scaleX, float scaleY, float degrees, float dx,
+                     float dy) {
+  const float radians = degrees * kPi / 180.0f;
+  const float c = cosf(radians);
+  const float s = sinf(radians);
+  for (uint8_t i = 0; i < stroke.count; ++i) {
+    const float px = (stroke.x[i] - pivotX) * scaleX;
+    const float py = (stroke.y[i] - pivotY) * scaleY;
+    stroke.x[i] = pivotX + px * c - py * s + dx;
+    stroke.y[i] = pivotY + px * s + py * c + dy;
+  }
+}
+
+void strokeCentroid(const CustomStroke& stroke, float& cx, float& cy) {
+  cx = 0.0f;
+  cy = 0.0f;
+  if (stroke.count == 0) return;
+  for (uint8_t i = 0; i < stroke.count; ++i) {
+    cx += stroke.x[i];
+    cy += stroke.y[i];
+  }
+  cx /= stroke.count;
+  cy /= stroke.count;
+}
+
+// Point at normalized arc position u (0..1) along a stroke.
+void strokeSample(const CustomStroke& stroke, float u, float& x, float& y) {
+  if (stroke.count == 0) {
+    x = 50.0f;
+    y = 50.0f;
+    return;
+  }
+  if (stroke.count == 1) {
+    x = stroke.x[0];
+    y = stroke.y[0];
+    return;
+  }
+  float total = 0.0f;
+  for (uint8_t i = 1; i < stroke.count; ++i) {
+    total += hypotf(stroke.x[i] - stroke.x[i - 1], stroke.y[i] - stroke.y[i - 1]);
+  }
+  if (total < 1e-4f) {
+    x = stroke.x[0];
+    y = stroke.y[0];
+    return;
+  }
+  float target = clamp01(u) * total;
+  for (uint8_t i = 1; i < stroke.count; ++i) {
+    const float length = hypotf(stroke.x[i] - stroke.x[i - 1],
+                                stroke.y[i] - stroke.y[i - 1]);
+    if (target <= length || i == stroke.count - 1) {
+      const float f = length < 1e-4f ? 0.0f : std::min(1.0f, target / length);
+      x = mixFloat(stroke.x[i - 1], stroke.x[i], f);
+      y = mixFloat(stroke.y[i - 1], stroke.y[i], f);
+      return;
+    }
+    target -= length;
+  }
+  x = stroke.x[stroke.count - 1];
+  y = stroke.y[stroke.count - 1];
+}
+
+// A procedural eye drawn as one capsule stroke: same centre line, same
+// thickness and same angle, so it matches drawEye()'s rounded silhouette.
+CustomStroke eyeAsStroke(const AvatarEngine::EyePose& eye, float blink) {
+  CustomStroke stroke;
+  const float width = std::max(4.0f, eye.width);
+  const float height = std::max(4.0f, eye.height * std::max(0.08f, blink));
+  const bool tall = height >= width;
+  const float radius = std::min(width, height) * 0.5f;
+  const float halfCore = std::max(0.0f, (std::max(width, height) - std::min(width, height)) * 0.5f);
+  const float radians = eye.angle * kPi / 180.0f;
+  // Long axis: vertical (0, 1) for tall eyes, horizontal (1, 0) for flat ones.
+  const float ax = tall ? 0.0f : 1.0f;
+  const float ay = tall ? 1.0f : 0.0f;
+  const float dx = (ax * cosf(radians) - ay * sinf(radians)) * halfCore;
+  const float dy = (ax * sinf(radians) + ay * cosf(radians)) * halfCore;
+  const float cx = pctFromDesign(eye.x);
+  const float cy = pctFromDesign(eye.y);
+  strokeAdd(stroke, cx - dx / 10.0f, cy - dy / 10.0f);
+  strokeAdd(stroke, cx + dx / 10.0f, cy + dy / 10.0f);
+  stroke.radius = radius;
+  return stroke;
+}
+
+CustomShape poseAsShape(const AvatarEngine::Pose& pose) {
+  CustomShape shape;
+  shape.strokes[0] = eyeAsStroke(pose.leftEye, 1.0f);
+  shape.strokes[1] = eyeAsStroke(pose.rightEye, 1.0f);
+  shape.count = 2;
+  return shape;
+}
+
+// A stroke that has not appeared yet: collapsed onto a point, zero thickness.
+CustomStroke collapsedStroke(float x, float y) {
+  CustomStroke stroke;
+  strokeAdd(stroke, x, y);
+  strokeAdd(stroke, x, y);
+  stroke.radius = 0.0f;
+  stroke.alpha = 0.0f;
+  return stroke;
+}
+
+// Morph shape a into shape b. Strokes are paired by index; a stroke missing on
+// one side grows out of / shrinks into a point near where it belongs.
+void morphShapes(const CustomShape& a, const CustomShape& b, float amount,
+                 CustomShape& out) {
+  out.count = 0;
+  const uint8_t count = std::max(a.count, b.count);
+  for (uint8_t index = 0; index < count && index < kCustomMaxStrokes; ++index) {
+    CustomStroke from;
+    CustomStroke to;
+    if (index < a.count) {
+      from = a.strokes[index];
+    } else {
+      float cx, cy;
+      strokeCentroid(b.strokes[index], cx, cy);
+      // Grow from the nearest point of the source shape (e.g. the drop grows
+      // out of the right eye stroke).
+      float bestX = cx, bestY = cy, best = 1e9f;
+      for (uint8_t s = 0; s < a.count; ++s) {
+        for (int k = 0; k <= 8; ++k) {
+          float px, py;
+          strokeSample(a.strokes[s], k / 8.0f, px, py);
+          const float d = hypotf(px - cx, py - cy);
+          if (d < best) { best = d; bestX = px; bestY = py; }
+        }
+      }
+      from = collapsedStroke(bestX, bestY);
+    }
+    if (index < b.count) {
+      to = b.strokes[index];
+    } else {
+      float cx, cy;
+      strokeCentroid(a.strokes[index], cx, cy);
+      float bestX = cx, bestY = cy, best = 1e9f;
+      for (uint8_t s = 0; s < b.count; ++s) {
+        for (int k = 0; k <= 8; ++k) {
+          float px, py;
+          strokeSample(b.strokes[s], k / 8.0f, px, py);
+          const float d = hypotf(px - cx, py - cy);
+          if (d < best) { best = d; bestX = px; bestY = py; }
+        }
+      }
+      to = collapsedStroke(bestX, bestY);
+    }
+    // Keep polyline direction consistent so strokes don't twist while morphing.
+    if (from.count >= 2 && to.count >= 2) {
+      const float same = hypotf(from.x[0] - to.x[0], from.y[0] - to.y[0]) +
+                         hypotf(from.x[from.count - 1] - to.x[to.count - 1],
+                                from.y[from.count - 1] - to.y[to.count - 1]);
+      const float flipped = hypotf(from.x[0] - to.x[to.count - 1],
+                                   from.y[0] - to.y[to.count - 1]) +
+                            hypotf(from.x[from.count - 1] - to.x[0],
+                                   from.y[from.count - 1] - to.y[0]);
+      if (flipped < same) {
+        for (uint8_t i = 0; i < to.count / 2; ++i) {
+          std::swap(to.x[i], to.x[to.count - 1 - i]);
+          std::swap(to.y[i], to.y[to.count - 1 - i]);
+        }
+      }
+    }
+
+    const uint8_t samples =
+        std::max<uint8_t>(2, std::max(from.count, to.count));
+    CustomStroke& result = shapeAdd(out);
+    for (uint8_t i = 0; i < samples; ++i) {
+      const float u = i / static_cast<float>(samples - 1);
+      float fx, fy, tx, ty;
+      strokeSample(from, u, fx, fy);
+      strokeSample(to, u, tx, ty);
+      strokeAdd(result, mixFloat(fx, tx, amount), mixFloat(fy, ty, amount));
+    }
+    result.radius = std::max(0.0f, mixFloat(from.radius, to.radius, amount));
+    result.alpha = clamp01(mixFloat(from.alpha, to.alpha, clamp01(amount)));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Per-expression animated shapes. t = seconds since the expression started.
+// ---------------------------------------------------------------------------
+
+void buildWink(CustomShape& shape, float t) {
+  // Left eye: the original standard idle eye (155 x 360 design units, fully
+  // rounded capsule), so the open eye of the wink matches the other faces.
+  // It bobs, breathes and leans playfully like before; breathing scales the
+  // whole eye uniformly so its proportions stay those of the original eye.
+  {
+    CustomStroke left = eyeAsStroke(
+        makeEye(-225.0f, -15.0f, 155.0f, 360.0f), 1.0f);
+    const float breathe = 1.0f + 0.035f * sinf(t * 3.1f);
+    const float bob = sinf(t * 2.7f) * 1.2f;
+    const float lean = sinf(t * 1.9f + 0.6f) * 4.0f;
+    const float sway = sinf(t * 1.3f) * 1.0f;
+    float cx, cy;
+    strokeCentroid(left, cx, cy);
+    transformStroke(left, cx, cy, breathe, breathe, lean, sway, bob);
+    left.radius *= breathe;
+    CustomStroke& slot = shapeAdd(shape);
+    slot = left;
+  }
+  // Right eye: closed, slightly tilted bar. It gives a little elastic
+  // "re-wink" every ~1.7 s: squeezes thinner/shorter, then springs back.
+  {
+    CustomStroke& right = shapeAdd(shape);
+    strokeAdd(right, 58.0f, 51.5f);
+    strokeAdd(right, 83.0f, 53.5f);
+    const float cycle = fmodf(t + 0.35f, 1.7f);
+    float squeeze = 0.0f;
+    float hop = 0.0f;
+    if (cycle < 0.62f) {
+      const float u = cycle / 0.62f;
+      // Quick close, springy release.
+      squeeze = sinf(u * kPi) * (1.0f - 0.25f * u);
+      hop = -sinf(u * kPi * 1.0f) * 1.6f + sinf(u * kPi * 2.0f) * 0.8f;
+    }
+    const float wobble = sinf(t * 3.3f) * 2.2f;
+    const float bob = sinf(t * 2.7f + 1.2f) * 1.3f;
+    transformStroke(right, 70.5f, 52.5f, 1.0f - 0.16f * squeeze,
+                    1.0f - 0.10f * squeeze, wobble - 3.0f * squeeze, 0.0f,
+                    bob + hop);
+    right.radius = kCustomStrokeRadius * (1.0f + 0.10f * squeeze);
+  }
+}
+
+void buildSquint(CustomShape& shape, float t) {
+  // > <  rhythmic squish-and-stretch with a bouncy double beat.
+  const float beat = sinf(t * 7.2f);
+  const float bounce = beat + 0.30f * sinf(t * 14.4f + 0.4f);
+  const float squeeze = 0.5f + 0.5f * bounce;  // ~0..1.15
+  const float wiggle = sinf(t * 9.5f) * 1.8f;
+  const float hop = -fabsf(sinf(t * 3.6f)) * 1.6f;
+  const float lx[3] = {12.0f, 35.0f, 15.0f};
+  const float ly[3] = {45.0f, 52.0f, 64.0f};
+  const float rx[3] = {89.0f, 65.0f, 86.0f};
+  const float ry[3] = {45.0f, 52.0f, 64.0f};
+  CustomStroke& left = shapeAdd(shape);
+  for (int i = 0; i < 3; ++i) strokeAdd(left, lx[i], ly[i]);
+  CustomStroke& right = shapeAdd(shape);
+  for (int i = 0; i < 3; ++i) strokeAdd(right, rx[i], ry[i]);
+  // Squeeze inward toward the middle and stretch vertically, alternating.
+  const float inward = 4.2f * squeeze;
+  transformStroke(left, 23.5f, 54.0f, 1.0f - 0.14f * squeeze,
+                  1.0f + 0.12f * squeeze, wiggle, inward, hop);
+  transformStroke(right, 76.5f, 54.0f, 1.0f - 0.14f * squeeze,
+                  1.0f + 0.12f * squeeze, -wiggle, -inward, hop);
+}
+
+void buildCozy(CustomShape& shape, float t) {
+  // U U  gentle floating, swaying arcs with soft breathing.
+  addUArc(shape, 25.0f, 41.0f, 58.0f, 20.0f);
+  addUArc(shape, 74.0f, 42.0f, 59.0f, 22.0f);
+  const float breath = 1.0f + 0.05f * sinf(t * 1.8f);
+  for (uint8_t i = 0; i < 2; ++i) {
+    const float phase = i == 0 ? 0.0f : 0.9f;
+    const float cx = i == 0 ? 25.0f : 74.0f;
+    const float cy = i == 0 ? 49.5f : 50.5f;
+    const float bob = sinf(t * 2.1f + phase) * 2.6f;
+    const float sway = sinf(t * 1.35f + phase * 0.5f) * 2.2f;
+    const float rock = sinf(t * 1.6f + phase) * 5.0f;
+    const float squash = 1.0f + 0.045f * sinf(t * 2.1f + phase + 1.0f);
+    transformStroke(shape.strokes[i], cx, cy, breath / squash, breath * squash,
+                    rock, sway, bob);
+  }
+}
+
+void buildPout(CustomShape& shape, float t) {
+  // / \  sulky droop that deepens and relaxes, with a tiny quiver and sway.
+  addSegment(shape, 16.0f, 60.0f, 38.0f, 53.0f);
+  addSegment(shape, 64.0f, 51.0f, 87.0f, 60.0f);
+  const float droop = 0.5f + 0.5f * sinf(t * 1.5f - 1.2f);
+  const float quiver = sinf(t * 17.0f) * 0.35f * (0.4f + 0.6f * droop);
+  const float sway = sinf(t * 1.1f) * 1.6f;
+  const float sigh = sinf(t * 1.5f - 1.2f) * 1.2f;
+  for (uint8_t i = 0; i < 2; ++i) {
+    CustomStroke& eye = shape.strokes[i];
+    const bool left = i == 0;
+    // Outer end is the lower, outer point; drooping pushes it further down
+    // and the inner end slightly up, deepening the sad slant.
+    const uint8_t outer = left ? 0 : 1;
+    const uint8_t inner = left ? 1 : 0;
+    eye.y[outer] += 3.4f * droop + quiver;
+    eye.y[inner] -= 1.4f * droop - quiver * 0.5f;
+    const float cx = left ? 27.0f : 75.5f;
+    transformStroke(eye, cx, 56.0f, 1.0f, 1.0f, 0.0f,
+                    sway + (left ? 1.0f : -1.0f) * 0.8f * droop,
+                    sigh + 1.0f * droop);
+  }
+}
+
+void buildSweat(CustomShape& shape, float t) {
+  // - ^ -  flat eyes that shift and pulse.
+  const float shift = sinf(t * 1.6f) * 1.4f;
+  const float pulse = sinf(t * 2.8f) * 0.7f;
+  const float tilt = sinf(t * 1.2f) * 1.6f;
+  addSegment(shape, 13.0f, 54.0f, 36.0f, 55.0f);
+  addSegment(shape, 64.0f, 56.0f, 89.0f, 55.0f);
+  transformStroke(shape.strokes[0], 24.5f, 54.5f, 1.0f, 1.0f, tilt,
+                  shift, pulse);
+  transformStroke(shape.strokes[1], 76.5f, 55.5f, 1.0f, 1.0f, -tilt,
+                  shift, -pulse * 0.6f);
+
+  // Hollow sweat drop hanging under the right eye, sliding down and looping.
+  {
+    constexpr float kDropRadius = 16.0f;
+    constexpr int kDropSegments = 10;
+    CustomStroke& drop = shapeAdd(shape, kDropRadius);
+    strokeAdd(drop, 79.0f, 57.5f);
+    strokeAdd(drop, 78.5f, 63.0f);
+    for (int index = 1; index <= kDropSegments; ++index) {
+      const float a = kPi * index / static_cast<float>(kDropSegments);
+      strokeAdd(drop, 84.5f - cosf(a) * 6.0f, 63.0f + sinf(a) * 6.0f);
+    }
+    strokeAdd(drop, 90.5f, 63.0f);
+    strokeAdd(drop, 90.0f, 57.0f);
+    // Loop: swell in place, slide down while stretching, shrink away at the
+    // bottom, then a new drop swells at the top.
+    constexpr float kLoopSeconds = 2.6f;
+    const float u = fmodf(t + 0.2f, kLoopSeconds) / kLoopSeconds;
+    float slide = 0.0f;
+    float size = 1.0f;
+    float stretch = 1.0f;
+    if (u < 0.18f) {
+      size = customPop(u / 0.18f);
+    } else if (u < 0.78f) {
+      const float s = (u - 0.18f) / 0.60f;
+      slide = smootherStep(s) * 9.0f;
+      stretch = 1.0f + 0.18f * sinf(s * kPi);
+    } else {
+      const float s = (u - 0.78f) / 0.22f;
+      slide = 9.0f + s * 2.0f;
+      size = 1.0f - smootherStep(s);
+    }
+    size = std::max(0.0f, size);
+    const float wobble = sinf(t * 5.0f) * 0.4f;
+    transformStroke(drop, 84.5f, 57.5f, std::max(0.02f, size),
+                    std::max(0.02f, size * stretch), 0.0f, wobble, slide);
+    drop.radius = kDropRadius * std::max(0.05f, size);
+    drop.alpha = size;
+  }
+
+  // Small ^ mouth that bobs and occasionally twitches.
+  {
+    constexpr float kMouthRadius = 19.0f;
+    CustomStroke& mouth = shapeAdd(shape, kMouthRadius);
+    strokeAdd(mouth, 45.0f, 76.0f);
+    strokeAdd(mouth, 50.0f, 70.0f);
+    strokeAdd(mouth, 56.0f, 75.0f);
+    const float bob = sinf(t * 3.4f) * 1.3f;
+    const float cycle = fmodf(t, 1.9f);
+    float twitch = 0.0f;
+    if (cycle < 0.32f) twitch = sinf(cycle / 0.32f * kPi);
+    const float scale = 1.0f + 0.10f * twitch;
+    transformStroke(mouth, 50.5f, 73.5f, scale, scale + 0.08f * twitch,
+                    sinf(t * 2.2f) * 3.0f + 4.0f * twitch,
+                    twitch * 1.2f, bob - twitch * 0.8f);
+  }
+}
+
+void buildCustomShape(ExpressionId expression, float t, CustomShape& shape) {
+  shape.count = 0;
+  switch (expression) {
+    case ExpressionId::Wink: buildWink(shape, t); break;
+    case ExpressionId::Squint: buildSquint(shape, t); break;
+    case ExpressionId::Cozy: buildCozy(shape, t); break;
+    case ExpressionId::Pout: buildPout(shape, t); break;
+    case ExpressionId::Sweat: buildSweat(shape, t); break;
+    default: break;
+  }
+}
+
+uint16_t fadeWhite(float alpha) {
+  const int level = static_cast<int>(lroundf(clamp01(alpha) * 255.0f));
+  return M5.Display.color565(level, level, level);
+}
+
+// Filled capsule (thick line with round caps) built from two triangles and
+// two circles. Unlike drawWideLine(), which scan-converts its bounding box
+// with a sqrtf per pixel and writes pixel by pixel (and blends the
+// antialiased fringe with a read-modify-write per pixel), these are plain
+// span fills, so a stroke costs a small fraction of the time.
+void fillCapsuleSpan(float x0, float y0, float x1, float y1, float radius,
+                     uint16_t color) {
+  const int capRadius = std::max(1, static_cast<int>(lroundf(radius)));
+  const float dx = x1 - x0;
+  const float dy = y1 - y0;
+  const float length = sqrtf(dx * dx + dy * dy);
+  if (length < 0.5f) {
+    M5.Display.fillCircle(lroundf(x0), lroundf(y0), capRadius, color);
+    return;
+  }
+  const float nx = -dy / length * radius;
+  const float ny = dx / length * radius;
+  const int16_t ax0 = static_cast<int16_t>(lroundf(x0 + nx));
+  const int16_t ay0 = static_cast<int16_t>(lroundf(y0 + ny));
+  const int16_t bx0 = static_cast<int16_t>(lroundf(x0 - nx));
+  const int16_t by0 = static_cast<int16_t>(lroundf(y0 - ny));
+  const int16_t ax1 = static_cast<int16_t>(lroundf(x1 + nx));
+  const int16_t ay1 = static_cast<int16_t>(lroundf(y1 + ny));
+  const int16_t bx1 = static_cast<int16_t>(lroundf(x1 - nx));
+  const int16_t by1 = static_cast<int16_t>(lroundf(y1 - ny));
+  M5.Display.fillTriangle(ax0, ay0, bx0, by0, ax1, ay1, color);
+  M5.Display.fillTriangle(bx0, by0, bx1, by1, ax1, ay1, color);
+  M5.Display.fillCircle(lroundf(x0), lroundf(y0), capRadius, color);
+  M5.Display.fillCircle(lroundf(x1), lroundf(y1), capRadius, color);
+}
+
+void drawShapeStroke(CustomCanvas& canvas, const CustomStroke& stroke) {
+  if (stroke.count == 0 || stroke.alpha < 0.04f || stroke.radius < 0.6f) {
+    return;
+  }
+  const float radius = std::max(1.0f, stroke.radius * canvas.unit);
+  const int capRadius = std::max(1, static_cast<int>(lroundf(radius)));
+  const uint16_t edge = stroke.alpha >= 0.999f ? kEyeEdgeColor
+                                               : fadeWhite(stroke.alpha * 0.45f);
+  const uint16_t core = stroke.alpha >= 0.999f ? kEyeColor
+                                               : fadeWhite(stroke.alpha);
+  int sx[kCustomMaxPoints];
+  int sy[kCustomMaxPoints];
+  for (uint8_t i = 0; i < stroke.count; ++i) {
+    const float dx = canvas.screenToDesignX(stroke.x[i]);
+    const float dy = canvas.screenToDesignY(stroke.y[i]);
+    sx[i] = lroundf(canvas.px(dx));
+    sy[i] = lroundf(canvas.py(dy));
+    canvas.include(dx, dy, stroke.radius + 1.5f);
+  }
+  // Same layering as before: a slightly wider grey silhouette, then the
+  // white core on top, giving the same ~1 px soft edge.
+  for (int pass = 0; pass < 2; ++pass) {
+    const float passRadius = pass == 0 ? radius + 1.1f : radius;
+    const int passCap = pass == 0 ? capRadius + 1 : capRadius;
+    const uint16_t color = pass == 0 ? edge : core;
+    if (stroke.count == 1) {
+      M5.Display.fillCircle(sx[0], sy[0], passCap, color);
+      continue;
+    }
+    for (uint8_t i = 1; i < stroke.count; ++i) {
+      fillCapsuleSpan(static_cast<float>(sx[i - 1]),
+                      static_cast<float>(sy[i - 1]),
+                      static_cast<float>(sx[i]), static_cast<float>(sy[i]),
+                      passRadius, color);
+    }
+  }
+}
+
+}  // namespace
+
+// Last drawn custom pose and the shape captured when a custom expression
+// started (file-scope because the shape types live in this TU only).
+CustomShape lastCustomShape_;
+bool lastCustomShapeValid_ = false;
+CustomShape customEnterShape_;
+bool customEnterCaptured_ = false;
+uint32_t customEnterStartedMs_ = 0;
+ExpressionId customEnterExpression_ = ExpressionId::Idle;
+
+void AvatarEngine::drawCustomExpression(ExpressionId expression,
+                                        float centerX, float centerY,
+                                        float scale, DirtyRect& bounds,
+                                        uint32_t nowMs) {
+  const float t = (nowMs - expressionStartedMs_) / 1000.0f;
+
+  // Capture what was on screen when this custom expression (re)started, so the
+  // entrance can morph out of it.
+  if (!customEnterCaptured_ || customEnterStartedMs_ != expressionStartedMs_ ||
+      customEnterExpression_ != expression) {
+    if (isCustomExpression(renderedExpression_) && lastCustomShapeValid_) {
+      customEnterShape_ = lastCustomShape_;
+    } else {
+      customEnterShape_ = poseAsShape(fromPose_);
+    }
+    customEnterCaptured_ = true;
+    customEnterStartedMs_ = expressionStartedMs_;
+    customEnterExpression_ = expression;
+  }
+
+  CustomShape animated;
+  buildCustomShape(expression, t, animated);
+  // Keep the pure animated pose (not the morphed one) for a later switch to
+  // another custom expression.
+  lastCustomShape_ = animated;
+  lastCustomShapeValid_ = true;
+
+  CustomShape shown = animated;
+  const uint32_t sinceStart = nowMs - expressionStartedMs_;
+  if (sinceStart < kCustomEnterMs) {
+    const float enter =
+        customSpring(sinceStart / static_cast<float>(kCustomEnterMs));
+    morphShapes(customEnterShape_, animated, enter, shown);
+  }
+
+  if (returnToBase_ && expressionEndsAtMs_ != 0) {
+    const int32_t remainingMs =
+        static_cast<int32_t>(expressionEndsAtMs_ - nowMs);
+    if (remainingMs < static_cast<int32_t>(kCustomExitMs)) {
+      const float exitAmount = smootherStep(
+          1.0f - remainingMs / static_cast<float>(kCustomExitMs));
+      const CustomShape baseShape = poseAsShape(spec(baseExpression_).keyframes[0].pose);
+      CustomShape exited;
+      morphShapes(shown, baseShape, exitAmount, exited);
+      shown = exited;
+    }
+  }
+
+  CustomCanvas canvas;
+  canvas.centerX = centerX;
+  canvas.centerY = centerY;
+  canvas.unit = scale;
+  for (uint8_t i = 0; i < shown.count; ++i) {
+    drawShapeStroke(canvas, shown.strokes[i]);
+  }
+
+  constexpr int kPadding = 4;
+  const bool any = canvas.maxX >= canvas.minX;
+  const int left =
+      std::max(0, static_cast<int>(floorf(canvas.minX)) - kPadding);
+  const int top =
+      std::max(0, static_cast<int>(floorf(canvas.minY)) - kPadding);
+  const int right = std::min(M5.Display.width(),
+                             static_cast<int>(ceilf(canvas.maxX)) + kPadding);
+  const int bottom =
+      std::min(M5.Display.height(),
+               static_cast<int>(ceilf(canvas.maxY)) + kPadding);
+  bounds = {static_cast<int16_t>(left), static_cast<int16_t>(top),
+            static_cast<int16_t>(std::max(0, right - left)),
+            static_cast<int16_t>(std::max(0, bottom - top)),
+            any && right > left && bottom > top};
+}
+
 AvatarEngine::DirtyRect AvatarEngine::mergeRects(const DirtyRect& first,
                                                   const DirtyRect& second) {
   if (!first.valid) return second;
@@ -1256,9 +1952,14 @@ void AvatarEngine::render(uint32_t nowMs) {
   const MotionSample motion =
       mixMotion(lifeMotion, emotionMotion, emotionBlend);
   Pose renderedPose = currentPose_;
-  if (swipePreviewDirection_ != 0 && swipePreviewAmount_ > 0.005f) {
+  const ExpressionId previewExpression =
+      swipePreviewDirection_ != 0 ? adjacentExpression(swipePreviewDirection_)
+                                  : targetExpression_;
+  if (swipePreviewDirection_ != 0 && swipePreviewAmount_ > 0.005f &&
+      !isCustomExpression(previewExpression) &&
+      !isCustomExpression(targetExpression_)) {
     const Pose& previewPose =
-        spec(adjacentExpression(swipePreviewDirection_)).keyframes[0].pose;
+        spec(previewExpression).keyframes[0].pose;
     renderedPose = interpolate(renderedPose, previewPose,
                                swipePreviewAmount_, Easing::Smooth);
   }
@@ -1320,6 +2021,7 @@ void AvatarEngine::render(uint32_t nowMs) {
               swipeOffsetY_ + shakeOffsetY_ * designScale * 0.30f);
 
   const float blink = blinkScale(nowMs);
+  const bool customActive = isCustomExpression(targetExpression_);
   DirtyRect leftBounds =
       eyeBounds(renderedPose.leftEye, centerX, centerY, blink);
   DirtyRect rightBounds =
@@ -1342,12 +2044,43 @@ void AvatarEngine::render(uint32_t nowMs) {
   }
 
   M5.Display.startWrite();
+  DirtyRect customBounds{};
   if (requiresFullClear_) {
     M5.Display.fillScreen(kBackground);
     requiresFullClear_ = false;
+  } else if (customActive || previousCustomBounds_.valid ||
+             renderedExpression_ != targetExpression_) {
+    // Custom stroke faces (and any expression switch) repaint the whole
+    // face area: the union of everything drawn last frame and everything
+    // drawn this frame, so no stroke or eye pixels are left behind.
+    DirtyRect area = mergeRects(previousLeftBounds_, previousRightBounds_);
+    area = mergeRects(area, previousCustomBounds_);
+    if (!customActive) {
+      area = mergeRects(area, leftBounds);
+      area = mergeRects(area, rightBounds);
+    } else {
+      // Placeholder pose bounds still cover the old eyes while switching.
+      area = mergeRects(area, leftBounds);
+      area = mergeRects(area, rightBounds);
+    }
+    clearDirtyRect(area);
   } else {
     clearDirtyRect(mergeRects(previousLeftBounds_, leftBounds));
     clearDirtyRect(mergeRects(previousRightBounds_, rightBounds));
+  }
+  if (customActive) {
+    // Follow touch / tilt like the procedural eyes do.
+    drawCustomExpression(targetExpression_,
+                         centerX + interactionX_ * designScale,
+                         centerY + interactionY_ * designScale, eyeScale,
+                         customBounds, nowMs);
+    previousLeftBounds_ = DirtyRect{};
+    previousRightBounds_ = DirtyRect{};
+    previousCustomBounds_ = customBounds;
+    renderedExpression_ = targetExpression_;
+    M5.Display.endWrite();
+    recordRenderMetrics(nowMs, renderStartedUs, micros());
+    return;
   }
   drawEye(renderedPose.leftEye, centerX, centerY, blink);
   drawEye(renderedPose.rightEye, centerX, centerY, blink);
@@ -1361,6 +2094,8 @@ void AvatarEngine::render(uint32_t nowMs) {
 
   previousLeftBounds_ = leftBounds;
   previousRightBounds_ = rightBounds;
+  previousCustomBounds_ = DirtyRect{};
+  renderedExpression_ = targetExpression_;
   recordRenderMetrics(nowMs, renderStartedUs, micros());
 }
 
