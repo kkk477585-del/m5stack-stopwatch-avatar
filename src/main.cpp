@@ -5,6 +5,7 @@
 #include <M5Unified.h>
 
 #include "avatar_engine.h"
+#include "remote_control.h"
 
 namespace {
 
@@ -29,10 +30,36 @@ enum class GestureAxis : uint8_t { None, Horizontal, Vertical };
 
 M5IOE1 ioe;
 AvatarEngine avatar;
+RemoteControl remoteControl;
 bool vibrationReady = false;
 bool diagnosticMode = false;
 bool diagnosticToggleLatched = false;
+bool wifiPortalToggleLatched = false;
+bool wasPortalActive = false;
+uint32_t lastPortalHintDrawMs = 0;
 uint32_t vibrationStopsAtMs = 0;
+// Non-blocking multi-pulse pattern player for remote haptics.
+constexpr uint8_t kMaxVibrationSteps = 5;
+struct VibrationStep {
+  bool on;
+  uint16_t durationMs;
+};
+VibrationStep vibrationPattern[kMaxVibrationSteps] = {};
+uint8_t vibrationPatternLength = 0;
+uint8_t vibrationPatternIndex = 0;
+uint8_t vibrationPatternStrength = 0;
+uint32_t vibrationStepEndsAtMs = 0;
+bool vibrationPatternActive = false;
+uint32_t lastRemoteCommandMs = 0;
+bool remoteCommandSeen = false;
+uint32_t nextIdleVarietyMs = 0;
+uint32_t autoThinkingEndsAtMs = 0;
+uint32_t autoThinkingStartedMs = 0;
+bool autoThinkingActive = false;
+ExpressionId lastVarietyExpression = ExpressionId::Count;
+uint32_t lastBumpReactionMs = 0;
+bool bumpReactionSeen = false;
+uint8_t bumpMotionSamples = 0;
 uint32_t lastDiagnosticRefreshMs = 0;
 uint32_t lastImuInteractionMs = 0;
 uint32_t shakeQuietStartedMs = 0;
@@ -118,16 +145,14 @@ void setDiagnosticEvent(const String& event) {
   Serial.println(event);
 }
 
-void stopVibration() {
+void writeVibrationPwm(uint8_t strength) {
   if (!vibrationReady) return;
-  const uint8_t pwmData[2] = {0, 0x80};
-  M5.In_I2C.writeRegister(kIoeAddress, kVibrationPwmRegister, pwmData,
-                          sizeof(pwmData), kIoeBusFrequency);
-  vibrationStopsAtMs = 0;
-}
-
-void startVibration(uint8_t strength = 160, uint16_t durationMs = 45) {
-  if (!vibrationReady) return;
+  if (strength == 0) {
+    const uint8_t pwmData[2] = {0, 0x80};
+    M5.In_I2C.writeRegister(kIoeAddress, kVibrationPwmRegister, pwmData,
+                            sizeof(pwmData), kIoeBusFrequency);
+    return;
+  }
   const uint16_t duty12 =
       static_cast<uint16_t>(strength) * 0x0FFF / 0xFF;
   const uint8_t pwmData[2] = {
@@ -137,12 +162,69 @@ void startVibration(uint8_t strength = 160, uint16_t durationMs = 45) {
   if (!M5.In_I2C.writeRegister(kIoeAddress, kVibrationPwmRegister, pwmData,
                                sizeof(pwmData), kIoeBusFrequency)) {
     Serial.println("Vibration PWM write failed");
-    return;
   }
+}
+
+void stopVibration() {
+  vibrationPatternActive = false;
+  vibrationPatternLength = 0;
+  vibrationStepEndsAtMs = 0;
+  if (!vibrationReady) return;
+  const uint8_t pwmData[2] = {0, 0x80};
+  M5.In_I2C.writeRegister(kIoeAddress, kVibrationPwmRegister, pwmData,
+                          sizeof(pwmData), kIoeBusFrequency);
+  vibrationStopsAtMs = 0;
+}
+
+void startVibration(uint8_t strength = 160, uint16_t durationMs = 45) {
+  if (!vibrationReady) return;
+  // Local haptics take over from any running remote pattern.
+  vibrationPatternActive = false;
+  vibrationPatternLength = 0;
+  vibrationStepEndsAtMs = 0;
+  writeVibrationPwm(strength);
   vibrationStopsAtMs = millis() + durationMs;
 }
 
+// level 1: 255 strength, 160 on / 80 off / 160 on
+// level 2: 255 strength, 180 on / 80 off / 180 on / 80 off / 180 on
+void startRemoteVibration(uint8_t level) {
+  if (!vibrationReady || level == 0) return;
+  vibrationPatternLength = 0;
+  if (level >= 2) {
+    vibrationPattern[vibrationPatternLength++] = {true, 180};
+    vibrationPattern[vibrationPatternLength++] = {false, 80};
+    vibrationPattern[vibrationPatternLength++] = {true, 180};
+    vibrationPattern[vibrationPatternLength++] = {false, 80};
+    vibrationPattern[vibrationPatternLength++] = {true, 180};
+  } else {
+    vibrationPattern[vibrationPatternLength++] = {true, 160};
+    vibrationPattern[vibrationPatternLength++] = {false, 80};
+    vibrationPattern[vibrationPatternLength++] = {true, 160};
+  }
+  vibrationPatternStrength = 255;
+  vibrationPatternIndex = 0;
+  vibrationPatternActive = true;
+  vibrationStopsAtMs = 0;
+  writeVibrationPwm(vibrationPatternStrength);
+  vibrationStepEndsAtMs = millis() + vibrationPattern[0].durationMs;
+  if (vibrationStepEndsAtMs == 0) vibrationStepEndsAtMs = 1;
+}
+
 void updateVibration(uint32_t nowMs) {
+  if (vibrationPatternActive) {
+    if (!reached(nowMs, vibrationStepEndsAtMs)) return;
+    ++vibrationPatternIndex;
+    if (vibrationPatternIndex >= vibrationPatternLength) {
+      stopVibration();
+      return;
+    }
+    const VibrationStep& step = vibrationPattern[vibrationPatternIndex];
+    writeVibrationPwm(step.on ? vibrationPatternStrength : 0);
+    vibrationStepEndsAtMs = nowMs + step.durationMs;
+    if (vibrationStepEndsAtMs == 0) vibrationStepEndsAtMs = 1;
+    return;
+  }
   if (reached(nowMs, vibrationStopsAtMs)) stopVibration();
 }
 
@@ -165,6 +247,20 @@ void trigger(ExpressionId expression, uint32_t nowMs,
   avatar.show(expression, nowMs, true, firstTransitionMs);
   startVibration();
   Serial.printf("Expression: %s\n", avatar.activeName());
+}
+
+ExpressionId pickVariety(const ExpressionId* pool, size_t count) {
+  if (count == 0) return ExpressionId::Happy;
+  ExpressionId picked = pool[random(0, static_cast<long>(count))];
+  if (count > 1 && picked == lastVarietyExpression) {
+    picked = pool[(static_cast<size_t>(random(0, static_cast<long>(count - 1))) +
+                   1) % count];
+    if (picked == lastVarietyExpression) {
+      picked = pool[0] == lastVarietyExpression ? pool[1] : pool[0];
+    }
+  }
+  lastVarietyExpression = picked;
+  return picked;
 }
 
 void handleProductTouch(uint32_t nowMs) {
@@ -242,9 +338,26 @@ void handleProductTouch(uint32_t nowMs) {
   }
 
   if (touch.wasClicked()) {
-    trigger(touch.getClickCount() >= 2 ? ExpressionId::Surprised
-                                       : ExpressionId::Happy,
-            nowMs);
+    const bool doubleTap = touch.getClickCount() >= 2;
+    static const ExpressionId kSingleTapPool[] = {
+        ExpressionId::Happy, ExpressionId::Wink, ExpressionId::Cozy,
+        ExpressionId::Squint, ExpressionId::Curious};
+    static const ExpressionId kDoubleTapPool[] = {
+        ExpressionId::Surprised, ExpressionId::Excited, ExpressionId::Squint,
+        ExpressionId::Sweat, ExpressionId::Pout};
+    const ExpressionId picked =
+        doubleTap ? pickVariety(kDoubleTapPool,
+                                sizeof(kDoubleTapPool) / sizeof(kDoubleTapPool[0]))
+                  : pickVariety(kSingleTapPool,
+                                sizeof(kSingleTapPool) / sizeof(kSingleTapPool[0]));
+    avatar.show(picked, nowMs, true);
+    if (doubleTap) {
+      startVibration(220, 65);
+    } else {
+      startVibration(210, 55);
+    }
+    Serial.printf("%s -> %s\n", doubleTap ? "Double tap" : "Tap",
+                  avatar.activeName());
   }
 }
 
@@ -312,6 +425,34 @@ void handleImuInteraction(uint32_t nowMs) {
   const float shakeDirectionY =
       std::max(-1.0f, std::min(1.0f, -deltaY / 0.28f));
   avatar.setShakeTarget(shakeDirectionX, shakeDirectionY, shakeIntensity);
+
+  // Medium bump / quick shake: stronger than desk vibration, weaker than
+  // the deliberate 4-swing dizzy gesture. Needs two lively samples and a
+  // cooldown so walking or a bag does not spam reactions.
+  constexpr float kBumpJerk = 0.34f;
+  constexpr uint32_t kBumpCooldownMs = 4000;
+  if (jerk >= kBumpJerk) {
+    if (bumpMotionSamples < 8) ++bumpMotionSamples;
+  } else if (bumpMotionSamples > 0) {
+    --bumpMotionSamples;
+  }
+  const bool bumpReady =
+      !bumpReactionSeen || (nowMs - lastBumpReactionMs >= kBumpCooldownMs);
+  if (!shakeReactionActive && bumpMotionSamples >= 2 && bumpReady &&
+      shakeSwingCount == 0 && jerk >= kBumpJerk) {
+    static const ExpressionId kBumpPool[] = {
+        ExpressionId::Squint, ExpressionId::Wink, ExpressionId::Sweat,
+        ExpressionId::Pout, ExpressionId::Surprised, ExpressionId::Excited,
+        ExpressionId::Dizzy};
+    const ExpressionId picked =
+        pickVariety(kBumpPool, sizeof(kBumpPool) / sizeof(kBumpPool[0]));
+    avatar.show(picked, nowMs, true, 140);
+    startVibration(200, 60);
+    lastBumpReactionMs = nowMs;
+    bumpReactionSeen = true;
+    bumpMotionSamples = 0;
+    Serial.printf("IMU bump -> %s jerk=%.2f\n", avatar.activeName(), jerk);
+  }
 
   if (!shakeReactionActive) {
     if (shakeSwingCount > 0 &&
@@ -452,6 +593,106 @@ void handleDiagnosticInput(uint32_t nowMs) {
   }
 }
 
+void handleWifiPortalToggle() {
+  const bool holdBOnly = M5.BtnB.pressedFor(3000) && !M5.BtnA.isPressed();
+  if (holdBOnly && !wifiPortalToggleLatched && !diagnosticMode) {
+    wifiPortalToggleLatched = true;
+    remoteControl.triggerPortal();
+    startVibration(180, 90);
+    Serial.println("Wi-Fi setup portal triggered (hold B 3s)");
+  } else if (!M5.BtnB.isPressed()) {
+    wifiPortalToggleLatched = false;
+  }
+}
+
+void handleRemoteCommands(uint32_t nowMs) {
+  RemoteCommand cmd{};
+  if (remoteControl.takePendingCommand(cmd)) {
+    if (avatar.showFromCommand(String(cmd.expression), nowMs)) {
+      lastRemoteCommandMs = nowMs;
+      remoteCommandSeen = true;
+      if (cmd.vibrateLevel > 0) {
+        startRemoteVibration(cmd.vibrateLevel);
+      }
+      Serial.printf("Remote command accepted: %s (seq=%ld, vib=%u)\n",
+                    avatar.activeName(), static_cast<long>(cmd.seq),
+                    static_cast<unsigned>(cmd.vibrateLevel));
+    }
+  }
+}
+
+void handleIdleVariety(uint32_t nowMs) {
+  if (remoteControl.isPortalActive()) return;
+  // Thinking is persistent, so an idle-variety Thinking is returned to idle
+  // by this timer instead of the engine's own return-to-base.
+  if (autoThinkingActive) {
+    if (avatar.activeExpression() != ExpressionId::Thinking ||
+        (remoteCommandSeen &&
+         static_cast<int32_t>(lastRemoteCommandMs - autoThinkingStartedMs) > 0)) {
+      autoThinkingActive = false;
+    } else if (static_cast<int32_t>(nowMs - autoThinkingEndsAtMs) >= 0) {
+      autoThinkingActive = false;
+      avatar.show(ExpressionId::Idle, nowMs, false);
+      return;
+    } else {
+      return;
+    }
+  }
+  if (avatar.activeExpression() != ExpressionId::Idle ||
+      avatar.baseExpression() != ExpressionId::Idle) {
+    nextIdleVarietyMs = 0;
+    return;
+  }
+  if (remoteCommandSeen && nowMs - lastRemoteCommandMs < 12000) {
+    nextIdleVarietyMs = 0;
+    return;
+  }
+  if (nextIdleVarietyMs == 0) {
+    nextIdleVarietyMs = nowMs + 10000 + random(0, 8001);
+    return;
+  }
+  if (static_cast<int32_t>(nowMs - nextIdleVarietyMs) < 0) return;
+
+  static const ExpressionId kIdlePool[] = {
+      ExpressionId::Wink,   ExpressionId::Cozy,    ExpressionId::Squint,
+      ExpressionId::Pout,   ExpressionId::Sweat,   ExpressionId::Happy,
+      ExpressionId::Curious, ExpressionId::Sleepy, ExpressionId::Thinking};
+  const ExpressionId picked =
+      pickVariety(kIdlePool, sizeof(kIdlePool) / sizeof(kIdlePool[0]));
+  // Silent on purpose: idle variety must never buzz by itself.
+  avatar.show(picked, nowMs, true);
+  if (picked == ExpressionId::Thinking) {
+    autoThinkingActive = true;
+    autoThinkingEndsAtMs = nowMs + 5000;
+    autoThinkingStartedMs = nowMs;
+  }
+  nextIdleVarietyMs = 0;
+  Serial.printf("Idle variety -> %s\n", avatar.activeName());
+}
+
+void drawWifiPortalHintIfNeeded(uint32_t nowMs) {
+  const bool portalNow = remoteControl.isPortalActive();
+  if (portalNow) {
+    if (!wasPortalActive || (nowMs - lastPortalHintDrawMs >= 1000)) {
+      lastPortalHintDrawMs = nowMs;
+      const int cx = M5.Display.width() / 2;
+      const int h = M5.Display.height();
+      M5.Display.startWrite();
+      M5.Display.setFont(&fonts::Font2);
+      M5.Display.setTextSize(1);
+      M5.Display.setTextDatum(top_center);
+      M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
+      M5.Display.drawString("WiFi: StopWatch-WiFi", cx, h - 68);
+      M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+      M5.Display.drawString("192.168.4.1", cx, h - 48);
+      M5.Display.endWrite();
+    }
+  } else if (wasPortalActive) {
+    avatar.invalidate();
+  }
+  wasPortalActive = portalNow;
+}
+
 void handleDiagnosticToggle() {
   const bool bothHeld = M5.BtnA.pressedFor(1000) && M5.BtnB.pressedFor(1000);
   if (bothHeld && !diagnosticToggleLatched) {
@@ -488,9 +729,10 @@ void setup() {
   Serial.println("Expression device started");
   Serial.println(
       "Commands: idle listening thinking happy excited curious confused "
-      "angry surprised sad sleepy dizzy");
+      "angry surprised sad sleepy dizzy wink squint cozy pout sweat");
   Serial.println("Playback test: once|loop|pingpong <expression>");
-  Serial.println("Hold A+B for hardware diagnostics");
+  remoteControl.begin();
+  Serial.println("Hold A+B for hardware diagnostics | Hold B 3s for Wi-Fi setup");
 }
 
 void loop() {
@@ -498,6 +740,7 @@ void loop() {
   const uint32_t nowMs = millis();
   updateVibration(nowMs);
   handleDiagnosticToggle();
+  handleWifiPortalToggle();
 
   if (diagnosticMode) {
     handleDiagnosticInput(nowMs);
@@ -513,7 +756,10 @@ void loop() {
     handleProductTouch(nowMs);
     handleImuInteraction(nowMs);
     handleSerialCommands(nowMs);
+    handleRemoteCommands(nowMs);
+    handleIdleVariety(nowMs);
     avatar.update(nowMs);
+    drawWifiPortalHintIfNeeded(nowMs);
   }
 
   // A short cooperative yield keeps input responsive without quantizing the

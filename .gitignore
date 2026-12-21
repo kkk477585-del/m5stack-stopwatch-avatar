@@ -12,3 +12,4 @@ compile_commands.json
 .vscode/launch.json
 .vscode/ipch/
 .DS_Store
+src/remote_secrets.h
